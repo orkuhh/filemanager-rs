@@ -17,7 +17,6 @@ impl Icons {
     
     // Folders
     pub const FOLDER: &'static str = "\u{E8B7}";          // Folder
-    pub const FOLDER_OPEN: &'static str = "\u{E838}";     // Open folder
     
     // Places
     pub const HOME: &'static str = "\u{E80F}";            // Home
@@ -27,7 +26,6 @@ impl Icons {
     pub const PICTURES: &'static str = "\u{EB9F}";        // Pictures
     pub const MUSIC: &'static str = "\u{EC4F}";           // Music
     pub const VIDEO: &'static str = "\u{E8B2}";           // Video
-    pub const RECENT: &'static str = "\u{E823}";          // Recent/History
     
     // Files
     pub const FILE: &'static str = "\u{E7C3}";            // Generic file

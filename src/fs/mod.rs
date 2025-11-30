@@ -15,6 +15,7 @@ pub struct FileEntry {
     pub size: u64,
     pub modified: Option<SystemTime>,
     pub extension: String,
+    pub is_hidden: bool,
 }
 
 impl FileEntry {
@@ -80,6 +81,8 @@ pub fn list_directory(path: &Path) -> io::Result<Vec<FileEntry>> {
             String::new()
         };
 
+        let is_hidden = is_hidden_file(&path, &name);
+
         entries.push(FileEntry {
             name,
             path,
@@ -87,10 +90,28 @@ pub fn list_directory(path: &Path) -> io::Result<Vec<FileEntry>> {
             size: metadata.len(),
             modified: metadata.modified().ok(),
             extension,
+            is_hidden,
         });
     }
 
     Ok(entries)
+}
+
+/// Check if a file is hidden (Windows hidden attribute or starts with dot)
+#[cfg(windows)]
+fn is_hidden_file(path: &Path, _name: &str) -> bool {
+    use std::os::windows::fs::MetadataExt;
+    const FILE_ATTRIBUTE_HIDDEN: u32 = 0x2;
+    
+    if let Ok(metadata) = fs::metadata(path) {
+        return metadata.file_attributes() & FILE_ATTRIBUTE_HIDDEN != 0;
+    }
+    false
+}
+
+#[cfg(not(windows))]
+fn is_hidden_file(_path: &Path, name: &str) -> bool {
+    name.starts_with('.')
 }
 
 /// Information about a drive/volume

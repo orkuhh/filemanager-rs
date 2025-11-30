@@ -3,8 +3,9 @@ use gpui::prelude::FluentBuilder;
 use std::path::PathBuf;
 use std::fs;
 
-use crate::fs::{FileEntry, list_directory, get_drives, DriveInfo, Icons, get_icon_for_path, get_place_icon, get_drive_icon};
+use crate::fs::{FileEntry, list_directory};
 use crate::ui::theme::Theme;
+
 
 /// Clipboard operation type
 #[allow(dead_code)]
@@ -37,6 +38,23 @@ pub enum SortBy {
     Type,
 }
 
+/// Context menu position and visibility
+#[derive(Clone, Default)]
+pub struct ContextMenu {
+    pub visible: bool,
+    pub position: Point<Pixels>,
+    #[allow(dead_code)]
+    pub target_index: Option<usize>,
+}
+
+/// Rename state
+#[derive(Clone, Default)]
+pub struct RenameState {
+    pub active: bool,
+    pub index: usize,
+    pub new_name: String,
+}
+
 /// Main File Manager View
 pub struct FileManager {
     pub current_path: PathBuf,
@@ -53,6 +71,9 @@ pub struct FileManager {
     pub search_active: bool,
     pub recently_used: Vec<PathBuf>,
     pub sidebar_collapsed: bool,
+    pub show_hidden: bool,
+    pub context_menu: ContextMenu,
+    pub rename_state: RenameState,
 }
 
 impl FileManager {
@@ -75,6 +96,9 @@ impl FileManager {
             search_active: false,
             recently_used: Vec::new(),
             sidebar_collapsed: false,
+            show_hidden: false,
+            context_menu: ContextMenu::default(),
+            rename_state: RenameState::default(),
         };
         
         app.refresh_directory();
@@ -152,6 +176,11 @@ impl FileManager {
     pub fn refresh_directory(&mut self) {
         match list_directory(&self.current_path) {
             Ok(mut entries) => {
+                // Filter hidden files if not showing them
+                if !self.show_hidden {
+                    entries.retain(|e| !e.name.starts_with('.') && !e.is_hidden);
+                }
+                
                 if self.search_active && !self.search_query.is_empty() {
                     let query = self.search_query.to_lowercase();
                     entries.retain(|e| e.name.to_lowercase().contains(&query));
@@ -374,41 +403,351 @@ impl FileManager {
         self.refresh_directory();
         cx.notify();
     }
+
+    /// Toggle hidden files visibility
+    pub fn toggle_hidden_files(&mut self, cx: &mut Context<Self>) {
+        self.show_hidden = !self.show_hidden;
+        self.refresh_directory();
+        cx.notify();
+    }
+
+    /// Create a new folder in current directory
+    pub fn create_new_folder(&mut self, cx: &mut Context<Self>) {
+        let mut folder_name = "New Folder".to_string();
+        let mut counter = 1;
+        let mut new_path = self.current_path.join(&folder_name);
+        
+        // Find unique name
+        while new_path.exists() {
+            folder_name = format!("New Folder ({})", counter);
+            new_path = self.current_path.join(&folder_name);
+            counter += 1;
+        }
+        
+        match fs::create_dir(&new_path) {
+            Ok(_) => {
+                self.refresh_directory();
+                // Find and select the new folder, then start rename
+                if let Some(idx) = self.entries.iter().position(|e| e.path == new_path) {
+                    self.selected_indices = vec![idx];
+                    self.start_rename(idx, cx);
+                }
+            }
+            Err(e) => {
+                self.error_message = Some(format!("Failed to create folder: {}", e));
+            }
+        }
+        cx.notify();
+    }
+
+    /// Create a new file in current directory
+    pub fn create_new_file(&mut self, cx: &mut Context<Self>) {
+        let mut file_name = "New File.txt".to_string();
+        let mut counter = 1;
+        let mut new_path = self.current_path.join(&file_name);
+        
+        while new_path.exists() {
+            file_name = format!("New File ({}).txt", counter);
+            new_path = self.current_path.join(&file_name);
+            counter += 1;
+        }
+        
+        match fs::File::create(&new_path) {
+            Ok(_) => {
+                self.refresh_directory();
+                if let Some(idx) = self.entries.iter().position(|e| e.path == new_path) {
+                    self.selected_indices = vec![idx];
+                    self.start_rename(idx, cx);
+                }
+            }
+            Err(e) => {
+                self.error_message = Some(format!("Failed to create file: {}", e));
+            }
+        }
+        cx.notify();
+    }
+
+    /// Start renaming the item at given index
+    pub fn start_rename(&mut self, index: usize, cx: &mut Context<Self>) {
+        if let Some(entry) = self.entries.get(index) {
+            self.rename_state = RenameState {
+                active: true,
+                index,
+                new_name: entry.name.clone(),
+            };
+            cx.notify();
+        }
+    }
+
+    /// Confirm the rename operation
+    pub fn confirm_rename(&mut self, cx: &mut Context<Self>) {
+        if !self.rename_state.active {
+            return;
+        }
+        
+        let new_name = self.rename_state.new_name.trim().to_string();
+        if new_name.is_empty() {
+            self.cancel_rename(cx);
+            return;
+        }
+        
+        if let Some(entry) = self.entries.get(self.rename_state.index) {
+            let new_path = entry.path.parent()
+                .map(|p| p.join(&new_name))
+                .unwrap_or_else(|| PathBuf::from(&new_name));
+            
+            if new_path != entry.path {
+                if new_path.exists() {
+                    self.error_message = Some(format!("'{}' already exists", new_name));
+                } else {
+                    match fs::rename(&entry.path, &new_path) {
+                        Ok(_) => {
+                            self.refresh_directory();
+                            // Re-select the renamed item
+                            if let Some(idx) = self.entries.iter().position(|e| e.path == new_path) {
+                                self.selected_indices = vec![idx];
+                            }
+                        }
+                        Err(e) => {
+                            self.error_message = Some(format!("Failed to rename: {}", e));
+                        }
+                    }
+                }
+            }
+        }
+        
+        self.rename_state = RenameState::default();
+        cx.notify();
+    }
+
+    /// Cancel rename operation
+    pub fn cancel_rename(&mut self, cx: &mut Context<Self>) {
+        self.rename_state = RenameState::default();
+        cx.notify();
+    }
+
+    /// Update rename text
+    #[allow(dead_code)]
+    pub fn update_rename_text(&mut self, text: String, cx: &mut Context<Self>) {
+        self.rename_state.new_name = text;
+        cx.notify();
+    }
+
+    /// Show context menu at position
+    pub fn show_context_menu(&mut self, position: Point<Pixels>, target_index: Option<usize>, cx: &mut Context<Self>) {
+        // If right-clicking on an item, select it
+        if let Some(idx) = target_index {
+            if !self.selected_indices.contains(&idx) {
+                self.selected_indices = vec![idx];
+            }
+        }
+        
+        self.context_menu = ContextMenu {
+            visible: true,
+            position,
+            target_index,
+        };
+        cx.notify();
+    }
+
+    /// Hide context menu
+    pub fn hide_context_menu(&mut self, cx: &mut Context<Self>) {
+        self.context_menu.visible = false;
+        cx.notify();
+    }
+
+    /// Handle keyboard events
+    pub fn handle_key_down(&mut self, event: &KeyDownEvent, cx: &mut Context<Self>) -> bool {
+        // If renaming, handle rename-specific keys
+        if self.rename_state.active {
+            match &event.keystroke.key {
+                key if key == "escape" => {
+                    self.cancel_rename(cx);
+                    return true;
+                }
+                key if key == "enter" => {
+                    self.confirm_rename(cx);
+                    return true;
+                }
+                _ => return false, // Let text input handle other keys
+            }
+        }
+        
+        // Hide context menu on any key
+        if self.context_menu.visible {
+            self.hide_context_menu(cx);
+        }
+        
+        let ctrl = event.keystroke.modifiers.control;
+        let shift = event.keystroke.modifiers.shift;
+        
+        match event.keystroke.key.as_str() {
+            // Navigation
+            "backspace" => {
+                self.go_up(cx);
+                true
+            }
+            "enter" => {
+                self.open_selected(cx);
+                true
+            }
+            
+            // Selection with arrow keys
+            "up" => {
+                self.select_previous(cx);
+                true
+            }
+            "down" => {
+                self.select_next(cx);
+                true
+            }
+            "home" => {
+                if !self.entries.is_empty() {
+                    self.select(0, cx);
+                }
+                true
+            }
+            "end" => {
+                if !self.entries.is_empty() {
+                    self.select(self.entries.len() - 1, cx);
+                }
+                true
+            }
+            
+            // File operations
+            "delete" => {
+                if shift {
+                    // Permanent delete (not implemented yet - could add confirm dialog)
+                    self.delete_selected(cx);
+                } else {
+                    self.delete_selected(cx);
+                }
+                true
+            }
+            "f2" => {
+                if self.selected_indices.len() == 1 {
+                    self.start_rename(self.selected_indices[0], cx);
+                }
+                true
+            }
+            "f5" => {
+                self.refresh_directory();
+                cx.notify();
+                true
+            }
+            
+            // Ctrl shortcuts
+            "a" if ctrl => {
+                self.select_all(cx);
+                true
+            }
+            "c" if ctrl => {
+                self.copy_selected(cx);
+                true
+            }
+            "x" if ctrl => {
+                self.cut_selected(cx);
+                true
+            }
+            "v" if ctrl => {
+                self.paste(cx);
+                true
+            }
+            "n" if ctrl && shift => {
+                self.create_new_folder(cx);
+                true
+            }
+            "h" if ctrl => {
+                self.toggle_hidden_files(cx);
+                true
+            }
+            
+            // Escape to clear selection
+            "escape" => {
+                self.clear_selection(cx);
+                true
+            }
+            
+            _ => false,
+        }
+    }
+
+    /// Select previous item
+    pub fn select_previous(&mut self, cx: &mut Context<Self>) {
+        if self.entries.is_empty() {
+            return;
+        }
+        
+        let new_index = if self.selected_indices.is_empty() {
+            self.entries.len() - 1
+        } else {
+            let current = self.selected_indices[0];
+            if current > 0 { current - 1 } else { 0 }
+        };
+        
+        self.selected_indices = vec![new_index];
+        cx.notify();
+    }
+
+    /// Select next item
+    pub fn select_next(&mut self, cx: &mut Context<Self>) {
+        if self.entries.is_empty() {
+            return;
+        }
+        
+        let new_index = if self.selected_indices.is_empty() {
+            0
+        } else {
+            let current = self.selected_indices[0];
+            if current < self.entries.len() - 1 { current + 1 } else { current }
+        };
+        
+        self.selected_indices = vec![new_index];
+        cx.notify();
+    }
 }
 
 impl Render for FileManager {
     fn render(&mut self, _window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let entries = self.entries.clone();
         let selected = self.selected_indices.clone();
-        let current_path = self.current_path.clone();
         let clipboard_paths = self.clipboard.paths.clone();
         let clipboard_op = self.clipboard.operation;
         let view_mode = self.view_mode;
-        let can_back = self.can_go_back();
-        let can_forward = self.can_go_forward();
-        let can_up = self.can_go_up();
-        let item_count = self.entries.len();
-        let selected_count = self.selected_indices.len();
-        let error_msg = self.error_message.clone();
         let sidebar_collapsed = self.sidebar_collapsed;
+        let context_menu_visible = self.context_menu.visible;
+        let context_menu_position = self.context_menu.position;
+        let rename_state = self.rename_state.clone();
 
         let entity = cx.entity().clone();
-        let entity_back = cx.entity().clone();
-        let entity_fwd = cx.entity().clone();
-        let entity_up = cx.entity().clone();
-        let entity_refresh = cx.entity().clone();
-        let entity_list = cx.entity().clone();
-        let entity_details = cx.entity().clone();
         let entity_sidebar_toggle = cx.entity().clone();
+        let entity_key = cx.entity().clone();
+        let entity_context = cx.entity().clone();
 
         div()
             .id("main")
             .size_full()
             .flex()
-            .flex_row()  // Horizontal: sidebar | right panel
+            .flex_row()
             .bg(Theme::BG_PRIMARY)
             .text_color(Theme::TEXT_PRIMARY)
-            // Sidebar (full height including titlebar area)
+            .key_context("FileManager")
+            .on_key_down(move |event, _window, cx| {
+                entity_key.update(cx, |fm, cx| {
+                    fm.handle_key_down(event, cx);
+                });
+            })
+            .on_mouse_down(MouseButton::Left, {
+                let entity_click = entity.clone();
+                move |_event, _window, cx| {
+                    entity_click.update(cx, |fm, cx| {
+                        if fm.context_menu.visible {
+                            fm.hide_context_menu(cx);
+                        }
+                    });
+                }
+            })
+            // Sidebar
             .when(!sidebar_collapsed, |this| {
                 this.child(self.render_sidebar(cx))
             })
@@ -420,202 +759,10 @@ impl Render for FileManager {
                     .h_full()
                     .flex()
                     .flex_col()
-                    // Custom titlebar (only on right side now)
+                    // Custom titlebar
                     .child(self.render_titlebar(sidebar_collapsed, entity_sidebar_toggle, cx))
                     // Toolbar
-                    .child(
-                        div()
-                            .id("toolbar")
-                            .w_full()
-                            .h(px(44.0))
-                            .px(px(12.0))
-                            .flex()
-                            .items_center()
-                            .gap(px(8.0))
-                            .bg(Theme::BG_SECONDARY)
-                            .border_b_1()
-                            .border_color(Theme::BORDER)
-                            // Back button
-                            .child({
-                                let btn = div()
-                                    .id("back-btn")
-                                    .w(px(32.0))
-                                    .h(px(32.0))
-                                    .flex()
-                                    .items_center()
-                                    .justify_center()
-                                    .rounded(px(6.0))
-                                    .cursor_pointer()
-                                    .text_size(px(16.0))
-                                    .opacity(if can_back { 1.0 } else { 0.4 })
-                                    .hover(|s| s.bg(Theme::BG_TERTIARY))
-                                    .child("←");
-                                if can_back {
-                                    btn.on_click(move |_event, _window, cx| {
-                                        entity_back.update(cx, |fm, cx| fm.go_back(cx));
-                                    })
-                                } else {
-                                    btn
-                                }
-                            })
-                            // Forward button
-                            .child({
-                                let btn = div()
-                                    .id("fwd-btn")
-                                    .w(px(32.0))
-                                    .h(px(32.0))
-                                    .flex()
-                                    .items_center()
-                                    .justify_center()
-                                    .rounded(px(6.0))
-                                    .cursor_pointer()
-                                    .text_size(px(16.0))
-                                    .opacity(if can_forward { 1.0 } else { 0.4 })
-                                    .hover(|s| s.bg(Theme::BG_TERTIARY))
-                                    .child("→");
-                                if can_forward {
-                                    btn.on_click(move |_event, _window, cx| {
-                                        entity_fwd.update(cx, |fm, cx| fm.go_forward(cx));
-                                    })
-                                } else {
-                                    btn
-                                }
-                            })
-                            // Up button
-                            .child({
-                                let btn = div()
-                                    .id("up-btn")
-                                    .w(px(32.0))
-                                    .h(px(32.0))
-                                    .flex()
-                                    .items_center()
-                                    .justify_center()
-                                    .rounded(px(6.0))
-                                    .cursor_pointer()
-                                    .text_size(px(16.0))
-                                    .opacity(if can_up { 1.0 } else { 0.4 })
-                                    .hover(|s| s.bg(Theme::BG_TERTIARY))
-                                    .child("↑");
-                                if can_up {
-                                    btn.on_click(move |_event, _window, cx| {
-                                        entity_up.update(cx, |fm, cx| fm.go_up(cx));
-                                    })
-                                } else {
-                                    btn
-                                }
-                            })
-                            // Refresh button
-                            .child(
-                                div()
-                                    .id("refresh-btn")
-                                    .w(px(32.0))
-                                    .h(px(32.0))
-                                    .flex()
-                                    .items_center()
-                                    .justify_center()
-                                    .rounded(px(6.0))
-                                    .cursor_pointer()
-                                    .text_size(px(16.0))
-                                    .hover(|s| s.bg(Theme::BG_TERTIARY))
-                                    .child("↻")
-                                    .on_click(move |_event, _window, cx| {
-                                        entity_refresh.update(cx, |fm, cx| {
-                                            fm.refresh_directory();
-                                            cx.notify();
-                                        });
-                                    })
-                            )
-                            // Separator between navigation and breadcrumbs
-                            .child(
-                                div()
-                                    .text_color(Theme::TEXT_DISABLED)
-                                    .text_size(px(16.0))
-                                    .px(px(4.0))
-                                    .child("|")
-                            )
-                            // Breadcrumbs
-                            .children({
-                                let mut breadcrumbs: Vec<AnyElement> = Vec::new();
-                                let mut accumulated_path = PathBuf::new();
-                                
-                                for (idx, component) in current_path.components().enumerate() {
-                                    let component_str = component.as_os_str().to_string_lossy().to_string();
-                                    accumulated_path.push(&component_str);
-                                    let nav_path = accumulated_path.clone();
-                                    let entity_nav = entity.clone();
-                                    
-                                    // Add separator before component (except first)
-                                    if idx > 0 {
-                                        breadcrumbs.push(
-                                            div()
-                                                .text_color(Theme::TEXT_DISABLED)
-                                                .text_size(px(13.0))
-                                                .child(">")
-                                                .into_any_element()
-                                        );
-                                    }
-                                    
-                                    // Add the clickable breadcrumb
-                                    breadcrumbs.push(
-                                        div()
-                                            .id(ElementId::Name(format!("breadcrumb-{}", idx).into()))
-                                            .px(px(6.0))
-                                            .py(px(4.0))
-                                            .rounded(px(4.0))
-                                            .cursor_pointer()
-                                            .text_size(px(13.0))
-                                            .hover(|s| s.bg(Theme::BG_TERTIARY))
-                                            .child(component_str)
-                                            .on_click(move |_event, _window, cx| {
-                                                entity_nav.update(cx, |fm, cx| {
-                                                    fm.navigate_to(nav_path.clone(), cx);
-                                                });
-                                            })
-                                            .into_any_element()
-                                    );
-                                }
-                                breadcrumbs
-                            })
-                            // Spacer to push view buttons to the right
-                            .child(div().flex_1())
-                            // View mode buttons
-                            .child(
-                                div()
-                                    .id("list-btn")
-                                    .w(px(32.0))
-                                    .h(px(32.0))
-                                    .flex()
-                                    .items_center()
-                                    .justify_center()
-                                    .rounded(px(6.0))
-                                    .cursor_pointer()
-                                    .text_size(px(16.0))
-                                    .bg(if view_mode == ViewMode::List { Theme::ACCENT_DIM } else { Theme::BG_TERTIARY })
-                                    .hover(|s| s.bg(Theme::BG_ELEVATED))
-                                    .child("☰")
-                                    .on_click(move |_event, _window, cx| {
-                                        entity_list.update(cx, |fm, cx| fm.set_view_mode(ViewMode::List, cx));
-                                    })
-                            )
-                            .child(
-                                div()
-                                    .id("details-btn")
-                                    .w(px(32.0))
-                                    .h(px(32.0))
-                                    .flex()
-                                    .items_center()
-                                    .justify_center()
-                                    .rounded(px(6.0))
-                                    .cursor_pointer()
-                                    .text_size(px(16.0))
-                                    .bg(if view_mode == ViewMode::Details { Theme::ACCENT_DIM } else { Theme::BG_TERTIARY })
-                                    .hover(|s| s.bg(Theme::BG_ELEVATED))
-                                    .child("≡")
-                                    .on_click(move |_event, _window, cx| {
-                                        entity_details.update(cx, |fm, cx| fm.set_view_mode(ViewMode::Details, cx));
-                                    })
-                            )
-                    )
+                    .child(self.render_toolbar(&entity, cx))
                     // File list area
                     .child(
                         div()
@@ -625,6 +772,14 @@ impl Render for FileManager {
                             .flex()
                             .flex_col()
                             .overflow_hidden()
+                            .on_mouse_down(MouseButton::Right, {
+                                let entity_ctx = entity_context.clone();
+                                move |event, _window, cx| {
+                                    entity_ctx.update(cx, |fm, cx| {
+                                        fm.show_context_menu(event.position, None, cx);
+                                    });
+                                }
+                            })
                             // Column headers (only in Details view)
                             .when(view_mode == ViewMode::Details, |this| {
                                 this.child(self.render_column_headers(cx))
@@ -641,627 +796,19 @@ impl Render for FileManager {
                                             let is_selected = selected.contains(&index);
                                             let is_cut = clipboard_op == Some(ClipboardOp::Cut) 
                                                 && clipboard_paths.contains(&entry.path);
-                                            self.render_file_row(entry.clone(), index, is_selected, is_cut, view_mode, &entity, cx)
+                                            let is_renaming = rename_state.active && rename_state.index == index;
+                                            self.render_file_row(entry.clone(), index, is_selected, is_cut, is_renaming, &rename_state, view_mode, &entity, cx)
                                         })
                                     )
                             )
                     )
                     // Status bar
-                    .child({
-                        let status = div()
-                            .id("status-bar")
-                            .w_full()
-                            .h(px(28.0))
-                            .px(px(12.0))
-                            .flex()
-                            .items_center()
-                            .gap(px(16.0))
-                            .bg(Theme::BG_PRIMARY)
-                            .border_t_1()
-                            .border_color(Theme::BORDER)
-                            .text_size(px(12.0))
-                            .text_color(Theme::TEXT_SECONDARY)
-                            .child(format!("{} items", item_count));
-                        
-                        let status = if selected_count > 0 {
-                            status.child(format!("{} selected", selected_count))
-                        } else {
-                            status
-                        };
-                        
-                        if let Some(err) = error_msg {
-                            status.child(
-                                div()
-                                    .flex_1()
-                                    .text_color(Theme::ERROR)
-                                    .child(err)
-                            )
-                        } else {
-                            status
-                        }
-                    })
+                    .child(self.render_status_bar())
             )
+            // Context menu overlay
+            .when(context_menu_visible, |this| {
+                this.child(self.render_context_menu(context_menu_position, &entity_context, cx))
+            })
     }
 }
 
-impl FileManager {
-    /// Renders an icon using Segoe MDL2 Assets font
-    fn icon(icon_char: &'static str) -> Div {
-        div()
-            .w(px(18.0))
-            .h(px(18.0))
-            .flex()
-            .items_center()
-            .justify_center()
-            .text_size(px(14.0))
-            .font_family("Segoe MDL2 Assets")
-            .child(icon_char)
-    }
-
-    /// Renders the custom titlebar with window controls
-    fn render_titlebar(&self, sidebar_collapsed: bool, entity_toggle: Entity<Self>, _cx: &mut Context<Self>) -> impl IntoElement {
-        div()
-            .id("titlebar")
-            .w_full()
-            .h(px(32.0))
-            .bg(Theme::BG_SECONDARY)
-            .border_b_1()
-            .border_color(Theme::BORDER)
-            .flex()
-            .items_center()
-            .justify_between()
-            // Left side - expand button (when collapsed) + draggable area
-            .child(
-                div()
-                    .id("titlebar-left")
-                    .flex_1()
-                    .h_full()
-                    .flex()
-                    .items_center()
-                    .px(px(12.0))
-                    .gap(px(8.0))
-                    // Show expand button when sidebar is collapsed
-                    .when(sidebar_collapsed, |this| {
-                        let entity_toggle_clone = entity_toggle.clone();
-                        this.child(
-                            div()
-                                .id("expand-sidebar-btn")
-                                .w(px(28.0))
-                                .h(px(28.0))
-                                .flex()
-                                .items_center()
-                                .justify_center()
-                                .rounded(px(4.0))
-                                .cursor_pointer()
-                                .hover(|s| s.bg(Theme::BG_TERTIARY))
-                                .child(Self::icon("\u{E700}")) // Hamburger menu icon
-                                .on_click(move |_event, _window, cx| {
-                                    entity_toggle_clone.update(cx, |fm, cx| {
-                                        fm.sidebar_collapsed = false;
-                                        cx.notify();
-                                    });
-                                })
-                        )
-                    })
-                    // Draggable area with app info when sidebar is collapsed
-                    .child(
-                        div()
-                            .id("titlebar-drag")
-                            .flex_1()
-                            .h_full()
-                            .flex()
-                            .items_center()
-                            .gap(px(8.0))
-                            .window_control_area(WindowControlArea::Drag)
-                            .when(sidebar_collapsed, |this| {
-                                this.child(
-                                    Self::icon("\u{E8B7}") // Folder icon
-                                        .text_color(Theme::ACCENT_DIM)
-                                )
-                                .child(
-                                    div()
-                                        .text_size(px(12.0))
-                                        .text_color(Theme::TEXT_PRIMARY)
-                                        .child("File Manager")
-                                )
-                            })
-                    )
-            )
-            // Right side - window controls
-            .child(
-                div()
-                    .id("window-controls")
-                    .h_full()
-                    .flex()
-                    .items_center()
-                    // Minimize button
-                    .child(
-                        div()
-                            .id("minimize-btn")
-                            .w(px(46.0))
-                            .h_full()
-                            .flex()
-                            .items_center()
-                            .justify_center()
-                            .cursor_pointer()
-                            .hover(|s| s.bg(Theme::BG_TERTIARY))
-                            .child(Self::icon("\u{E921}")) // Minimize icon
-                            .on_click(|_ev, window, _cx| {
-                                window.minimize_window();
-                            })
-                    )
-                    // Maximize button
-                    .child(
-                        div()
-                            .id("maximize-btn")
-                            .w(px(46.0))
-                            .h_full()
-                            .flex()
-                            .items_center()
-                            .justify_center()
-                            .cursor_pointer()
-                            .hover(|s| s.bg(Theme::BG_TERTIARY))
-                            .child(Self::icon("\u{E922}")) // Maximize icon
-                            .on_click(|_ev, window, _cx| {
-                                window.toggle_fullscreen();
-                            })
-                    )
-                    // Close button
-                    .child(
-                        div()
-                            .id("close-btn")
-                            .w(px(46.0))
-                            .h_full()
-                            .flex()
-                            .items_center()
-                            .justify_center()
-                            .cursor_pointer()
-                            .hover(|s| s.bg(Theme::ERROR))
-                            .child(Self::icon("\u{E8BB}")) // Close icon
-                            .on_click(|_ev, _window, cx| {
-                                cx.quit();
-                            })
-                    )
-            )
-    }
-
-    fn render_sidebar(&self, cx: &mut Context<Self>) -> impl IntoElement {
-        let entity = cx.entity().clone();
-        let entity_toggle = cx.entity().clone();
-        let current_path = self.current_path.clone();
-        
-        div()
-            .id("sidebar")
-            .w(px(200.0))
-            .h_full()
-            .bg(Theme::BG_SECONDARY)
-            .border_r_1()
-            .border_color(Theme::BORDER)
-            .flex()
-            .flex_col()
-            // Sidebar header (titlebar area for sidebar)
-            .child(
-                div()
-                    .id("sidebar-header")
-                    .w_full()
-                    .h(px(32.0))
-                    .px(px(8.0))
-                    .flex()
-                    .items_center()
-                    .justify_between()
-                    .border_b_1()
-                    .border_color(Theme::BORDER)
-                    // App icon and title (draggable)
-                    .child(
-                        div()
-                            .flex_1()
-                            .h_full()
-                            .flex()
-                            .items_center()
-                            .gap(px(8.0))
-                            .window_control_area(WindowControlArea::Drag)
-                            .child(
-                                Self::icon("\u{E8B7}") // Folder icon
-                                    .text_color(Theme::ACCENT_DIM)
-                            )
-                            .child(
-                                div()
-                                    .text_size(px(12.0))
-                                    .text_color(Theme::TEXT_PRIMARY)
-                                    .font_weight(FontWeight::MEDIUM)
-                                    .child("File Manager")
-                            )
-                    )
-                    // Collapse button
-                    .child(
-                        div()
-                            .id("collapse-btn")
-                            .w(px(24.0))
-                            .h(px(24.0))
-                            .flex()
-                            .items_center()
-                            .justify_center()
-                            .rounded(px(4.0))
-                            .cursor_pointer()
-                            .hover(|s| s.bg(Theme::BG_TERTIARY))
-                            .child(Self::icon("\u{E76B}")) // ChevronLeft icon
-                            .on_click(move |_event, _window, cx| {
-                                entity_toggle.update(cx, |fm, cx| {
-                                    fm.sidebar_collapsed = true;
-                                    cx.notify();
-                                });
-                            })
-                    )
-            )
-            // Scrollable content
-            .child(
-                div()
-                    .id("sidebar-content")
-                    .flex_1()
-                    .overflow_y_scroll()
-                    .p(px(8.0))
-                    .flex()
-                    .flex_col()
-                    .gap(px(2.0))
-                    // Drives section
-                    .child(
-                        div()
-                            .px(px(8.0))
-                            .py(px(6.0))
-                            .text_size(px(11.0))
-                            .text_color(Theme::TEXT_SECONDARY)
-                            .font_weight(FontWeight::SEMIBOLD)
-                            .child("Drives")
-                    )
-                    .children(self.render_drives(&entity, &current_path))
-                    .child(div().h(px(12.0)))
-                    // Places section
-                    .child(
-                        div()
-                            .px(px(8.0))
-                            .py(px(6.0))
-                            .text_size(px(11.0))
-                            .text_color(Theme::TEXT_SECONDARY)
-                            .font_weight(FontWeight::SEMIBOLD)
-                            .child("Places")
-                    )
-                    .children(self.render_places(&entity, &current_path))
-                    .child(div().h(px(12.0)))
-                    // Recently Used section
-                    .child(
-                        div()
-                            .px(px(8.0))
-                            .py(px(6.0))
-                            .text_size(px(11.0))
-                            .text_color(Theme::TEXT_SECONDARY)
-                            .font_weight(FontWeight::SEMIBOLD)
-                            .child("Recently Used")
-                    )
-                    .children(self.render_recently_used(&entity, &current_path))
-            )
-    }
-
-    fn render_places(&self, entity: &Entity<Self>, current_path: &PathBuf) -> Vec<impl IntoElement> {
-        let mut items: Vec<Stateful<Div>> = Vec::new();
-        
-        let locations: [(Option<PathBuf>, &str, &str); 6] = [
-            (dirs_next::desktop_dir(), "Desktop", "Desktop"),
-            (dirs_next::document_dir(), "Documents", "Documents"),
-            (dirs_next::download_dir(), "Downloads", "Downloads"),
-            (dirs_next::picture_dir(), "Pictures", "Pictures"),
-            (dirs_next::audio_dir(), "Music", "Music"),
-            (dirs_next::video_dir(), "Videos", "Videos"),
-        ];
-
-        for (path_opt, place_type, label) in locations {
-            if let Some(path) = path_opt {
-                if path.exists() {
-                    let is_current = current_path == &path;
-                    let entity_clone = entity.clone();
-                    let path_clone = path.clone();
-                    let icon = get_place_icon(place_type);
-                    
-                    items.push(
-                        div()
-                            .id(SharedString::from(format!("place-{}", label)))
-                            .w_full()
-                            .h(px(28.0))
-                            .px(px(8.0))
-                            .flex()
-                            .items_center()
-                            .gap(px(8.0))
-                            .rounded(px(4.0))
-                            .cursor_pointer()
-                            .text_size(px(13.0))
-                            .bg(if is_current { Theme::ACCENT_DIM } else { Theme::TRANSPARENT })
-                            .text_color(if is_current { Theme::TEXT_PRIMARY } else { Theme::TEXT_SECONDARY })
-                            .hover(|s| s.bg(Theme::BG_TERTIARY))
-                            .child(Self::icon(icon))
-                            .child(label)
-                            .on_click(move |_event, _window, cx| {
-                                entity_clone.update(cx, |fm, cx| {
-                                    fm.navigate_to(path_clone.clone(), cx);
-                                });
-                            })
-                    );
-                }
-            }
-        }
-        
-        items
-    }
-
-    fn render_drives(&self, entity: &Entity<Self>, current_path: &PathBuf) -> Vec<impl IntoElement> {
-        get_drives()
-            .into_iter()
-            .map(|drive: DriveInfo| {
-                let display_name = drive.display_name();
-                let is_current = current_path.starts_with(&drive.path);
-                let entity_clone = entity.clone();
-                let drive_path = drive.path.clone();
-                let icon = get_drive_icon(drive.drive_type);
-                
-                div()
-                    .id(SharedString::from(format!("drive-{}", drive.letter)))
-                    .w_full()
-                    .h(px(28.0))
-                    .px(px(8.0))
-                    .flex()
-                    .items_center()
-                    .gap(px(8.0))
-                    .rounded(px(4.0))
-                    .cursor_pointer()
-                    .text_size(px(13.0))
-                    .bg(if is_current { Theme::ACCENT_DIM } else { Theme::TRANSPARENT })
-                    .text_color(if is_current { Theme::TEXT_PRIMARY } else { Theme::TEXT_SECONDARY })
-                    .hover(|s| s.bg(Theme::BG_TERTIARY))
-                    .child(Self::icon(icon))
-                    .child(display_name)
-                    .on_click(move |_event, _window, cx| {
-                        entity_clone.update(cx, |fm, cx| {
-                            fm.navigate_to(drive_path.clone(), cx);
-                        });
-                    })
-            })
-            .collect()
-    }
-
-    fn render_recently_used(&self, entity: &Entity<Self>, current_path: &PathBuf) -> Vec<impl IntoElement> {
-        if self.recently_used.is_empty() {
-            return vec![
-                div()
-                    .id("recent-empty")
-                    .w_full()
-                    .h(px(28.0))
-                    .px(px(8.0))
-                    .flex()
-                    .items_center()
-                    .text_size(px(12.0))
-                    .text_color(Theme::TEXT_DISABLED)
-                    .child("No recent folders")
-            ];
-        }
-        
-        self.recently_used
-            .iter()
-            .enumerate()
-            .filter(|(_, path)| path.exists())
-            .map(|(idx, path)| {
-                let name = path.file_name()
-                    .map(|n| n.to_string_lossy().to_string())
-                    .unwrap_or_else(|| path.to_string_lossy().to_string());
-                let is_current = current_path == path;
-                let entity_clone = entity.clone();
-                let path_clone = path.clone();
-                
-                div()
-                    .id(SharedString::from(format!("recent-{}", idx)))
-                    .w_full()
-                    .h(px(28.0))
-                    .px(px(8.0))
-                    .flex()
-                    .items_center()
-                    .gap(px(8.0))
-                    .rounded(px(4.0))
-                    .cursor_pointer()
-                    .text_size(px(13.0))
-                    .bg(if is_current { Theme::ACCENT_DIM } else { Theme::TRANSPARENT })
-                    .text_color(if is_current { Theme::TEXT_PRIMARY } else { Theme::TEXT_SECONDARY })
-                    .hover(|s| s.bg(Theme::BG_TERTIARY))
-                    .child(Self::icon(Icons::FOLDER))
-                    .child(name)
-                    .on_click(move |_event, _window, cx| {
-                        entity_clone.update(cx, |fm, cx| {
-                            fm.navigate_to(path_clone.clone(), cx);
-                        });
-                    })
-            })
-            .collect()
-    }
-
-    fn render_column_headers(&self, cx: &mut Context<Self>) -> impl IntoElement {
-        let sort_by = self.sort_by;
-        let sort_ascending = self.sort_ascending;
-        
-        let entity_name = cx.entity().clone();
-        let entity_type = cx.entity().clone();
-        let entity_size = cx.entity().clone();
-        let entity_modified = cx.entity().clone();
-
-        let sort_indicator = |col: SortBy| -> &'static str {
-            if sort_by == col {
-                if sort_ascending { " ▲" } else { " ▼" }
-            } else {
-                ""
-            }
-        };
-
-        div()
-            .id("column-headers")
-            .w_full()
-            .h(px(28.0))
-            .px(px(16.0))
-            .flex()
-            .items_center()
-            .gap(px(12.0))
-            .bg(Theme::BG_SECONDARY)
-            .border_b_1()
-            .border_color(Theme::BORDER)
-            .text_size(px(12.0))
-            .text_color(Theme::TEXT_SECONDARY)
-            .font_weight(FontWeight::MEDIUM)
-            // Icon spacer
-            .child(div().w(px(20.0)))
-            // Name column
-            .child(
-                div()
-                    .id("col-name")
-                    .flex_1()
-                    .cursor_pointer()
-                    .hover(|s| s.text_color(Theme::TEXT_PRIMARY))
-                    .child(format!("Name{}", sort_indicator(SortBy::Name)))
-                    .on_click(move |_event, _window, cx| {
-                        entity_name.update(cx, |fm, cx| fm.set_sort(SortBy::Name, cx));
-                    })
-            )
-            // Type column
-            .child(
-                div()
-                    .id("col-type")
-                    .w(px(80.0))
-                    .cursor_pointer()
-                    .hover(|s| s.text_color(Theme::TEXT_PRIMARY))
-                    .child(format!("Type{}", sort_indicator(SortBy::Type)))
-                    .on_click(move |_event, _window, cx| {
-                        entity_type.update(cx, |fm, cx| fm.set_sort(SortBy::Type, cx));
-                    })
-            )
-            // Size column
-            .child(
-                div()
-                    .id("col-size")
-                    .w(px(80.0))
-                    .cursor_pointer()
-                    .hover(|s| s.text_color(Theme::TEXT_PRIMARY))
-                    .child(format!("Size{}", sort_indicator(SortBy::Size)))
-                    .on_click(move |_event, _window, cx| {
-                        entity_size.update(cx, |fm, cx| fm.set_sort(SortBy::Size, cx));
-                    })
-            )
-            // Modified column
-            .child(
-                div()
-                    .id("col-modified")
-                    .w(px(140.0))
-                    .cursor_pointer()
-                    .hover(|s| s.text_color(Theme::TEXT_PRIMARY))
-                    .child(format!("Modified{}", sort_indicator(SortBy::Modified)))
-                    .on_click(move |_event, _window, cx| {
-                        entity_modified.update(cx, |fm, cx| fm.set_sort(SortBy::Modified, cx));
-                    })
-            )
-    }
-
-    fn render_file_row(
-        &self,
-        entry: FileEntry,
-        index: usize,
-        is_selected: bool,
-        is_cut: bool,
-        view_mode: ViewMode,
-        entity: &Entity<Self>,
-        _cx: &mut Context<Self>,
-    ) -> impl IntoElement {
-        let icon = get_icon_for_path(&entry.path, entry.is_dir);
-        let text_color = if is_cut { Theme::TEXT_DISABLED } else { Theme::TEXT_PRIMARY };
-        let name = entry.name.clone();
-        let file_type = entry.file_type().to_string();
-        let size = entry.formatted_size();
-        let modified = entry.formatted_modified();
-        let is_dir = entry.is_dir;
-        
-        let entity_click = entity.clone();
-        
-        let base = div()
-            .id(SharedString::from(format!("file-{}", index)))
-            .w_full()
-            .h(px(28.0))
-            .px(px(8.0))
-            .flex()
-            .items_center()
-            .rounded(px(4.0))
-            .cursor_pointer()
-            .bg(if is_selected { Theme::ACCENT_DIM } else { Theme::TRANSPARENT })
-            .hover(|s| s.bg(Theme::BG_TERTIARY))
-            .text_color(text_color)
-            .text_size(px(13.0));
-
-        let row = match view_mode {
-            ViewMode::List => {
-                // Simple view: just icon and name
-                base
-                    .gap(px(8.0))
-                    .child(
-                        Self::icon(icon)
-                            .text_color(if is_dir { Theme::FOLDER } else { Theme::FILE })
-                    )
-                    .child(
-                        div()
-                            .flex_1()
-                            .overflow_hidden()
-                            .child(name)
-                    )
-            }
-            ViewMode::Details => {
-                // Detailed view: icon, name, type, size, modified date
-                base
-                    .gap(px(12.0))
-                    .child(
-                        Self::icon(icon)
-                            .text_color(if is_dir { Theme::FOLDER } else { Theme::FILE })
-                    )
-                    .child(
-                        div()
-                            .flex_1()
-                            .overflow_hidden()
-                            .child(name)
-                    )
-                    .child(
-                        div()
-                            .w(px(80.0))
-                            .text_size(px(12.0))
-                            .text_color(Theme::TEXT_SECONDARY)
-                            .child(file_type)
-                    )
-                    .child(
-                        div()
-                            .w(px(80.0))
-                            .text_size(px(12.0))
-                            .text_color(Theme::TEXT_SECONDARY)
-                            .child(size)
-                    )
-                    .child(
-                        div()
-                            .w(px(140.0))
-                            .text_size(px(12.0))
-                            .text_color(Theme::TEXT_SECONDARY)
-                            .child(modified)
-                    )
-            }
-        };
-
-        row.on_click(move |event, _window, cx| {
-            entity_click.update(cx, |fm, cx| {
-                // Double-click detection via click count
-                if event.click_count() == 2 {
-                    fm.selected_indices = vec![index];
-                    fm.open_selected(cx);
-                } else if event.modifiers().control {
-                    fm.toggle_select(index, cx);
-                } else {
-                    fm.select(index, cx);
-                }
-            });
-        })
-    }
-}
